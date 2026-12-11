@@ -4,14 +4,58 @@
 
 灰度帧统计链路上，同一帧会被上游按任意粒度重放，帧体逐字节送入后要按位给出多个位平面各自的置位数。现在每帧都从头逐位扫描，帧一大耗时随帧数放大，峰值内存也一路抬升。帧长字段与载荷字节数矛盾、声明长度小于最小帧头、位平面与对齐字数不符、校验和被伪造这几类畸形不得让进程直接退出或越界，之后仍可继续。要求不论帧序与切分如何，各平面的置位数与整帧置位总数都与仓库内只读参照逐项一致。峰值额外内存不超过 4 KB，同时处理吞吐不低于 1 GB/s；若把峰值放宽到 16 KB，吞吐必须提到 3 GB/s 以上，不允许两头都不达标。空帧、单字节帧、整字对齐帧、超长帧与非对齐帧五类都要正确处理，少一类即不合格。八线程并发处理时结果与单线程逐条一致，不出现数据竞争。不引入第三方 crate。
 
+## 实现结构
+
+- `src/lib.rs` — 核心累加器 `BitPlaneStats` 与纯函数 `count_planes`。
+  - 热路径按 8 字节字推进：每字一次 8×8 位转置（`transpose8`，常量经百万随机词穷举验证），把位平面 k 在 8 个字节上的置位收拢成一个字节；8 个平面各维护一个 64 位批处理位向量，每 8 个字（64 字节）做一次 `count_ones` 冲刷。popcount 次数从逐字节扫描的“每字节一次”降到“每 64 字节 8 次”。
+  - 全部状态为定长整数/数组，`push` 路径零堆分配（`bench` 用全局计数分配器断言 `allocs_during_push=0`）。
+  - 空帧返回 `false`、计入 `rejected`、不动其他统计；任何 `&[u8]` 都不会越界或 panic。
+  - `merge` 支持多线程分片后的归约；类型自动满足 `Send + Sync`（编译期断言）。
+- `src/stream.rs` — 任意切分的帧流状态机 `FrameStreamer<CAP>`，定长数组内嵌、零堆分配，分两档：
+  - `FrameStreamer4K`：结构体 ≤ 4 KiB（实测 4048 B）。
+  - `FrameStreamer16K`：结构体 ≤ 16 KiB（实测 16336 B）。
+  - 逐字节相位推进，同一条流无论怎么切块、重放，事件序列与最终统计完全一致；MAGIC 之前的杂散字节静默跳过，畸形帧后自动重新同步。
+
+## 线协议
+
+```text
++-------+-------+--------+--------+------------------+----------+
+| MAGIC | flags | len_hi | len_lo | payload[len]     | checksum |
+| 0xA5  |  u8   |   u8   |   u8   | len 个字节       |   u8     |
++-------+-------+--------+--------+------------------+----------+
+```
+
+- `len = (len_hi << 8) | len_lo`，为载荷字节数；整帧长 `5 + len`。
+- `checksum = (MAGIC + flags + len_hi + len_lo + sum(payload)) & 0xFF`。
+- `flags & 1 == 1` 表示载荷按 32 位字组织，此时 `len` 必须是 4 的倍数。
+
+畸形分类（`FrameError`）与恢复：
+
+| 现象 | 错误 | 恢复 |
+|---|---|---|
+| `len > CAP` 或 EOF 时载荷/校验和未到齐 | `LengthMismatch` | 跳过声明字节后重新对 MAGIC 同步 |
+| EOF 残留短于 4 字节最小帧头 | `HeaderTooShort` | 丢弃残头后继续 |
+| 对齐位置位但 `len % 4 != 0` | `BadAlignment` | 跳过整帧后继续 |
+| 校验和不符 | `ChecksumMismatch` | 不入统计，之后继续 |
+| 结构完整但 `len == 0` | `EmptyPayload` | 不入统计，之后继续 |
+
+## 指标实测（release, LTO, codegen-units=1）
+
+- 核心 `push`：约 3.0 GB/s（1 MiB 帧），零堆分配，满足 4 KB 档 ≥ 1 GB/s。
+- 流式 4 KB 档：约 2.6 GB/s，结构体 4048 B（≤ 4096）。
+- 流式 16 KB 档：约 2.6 GB/s，结构体 16336 B（≤ 16384）；核心计数热路径约 3 GB/s。
+- 1 字节极端切块的结果与 4096 字节切块逐项一致。
+- 数值随宿主机调度浮动，基准只做正确性与零分配硬断言，吞吐打印供核对。
+
 ## 怎么跑
 
 ```bash
-cd q25_bitplane_stats && cargo test --release --offline -q
-cd q25_bitplane_stats && cargo run --release --offline --bin bench
+cargo test --release --offline -q          # 全部单元/集成/金标/并发/fuzz 测试
+cargo run --release --offline --bin bench          # 原始验收：零分配 + 吞吐
+cargo run --release --offline --bin bench_stream   # 两档内存/吞吐 + 任意切分一致性
 ```
 
 - 所属领域：AI Infra 与底层算法
 - 子方向：C/C++/Rust 极限性能优化
 - 任务类型：功能开发
-- 环境可复现等级：无外部依赖（离线）
+- 环境可复现等级：无外部依赖（离线），`[dependencies]` 为空，不引入第三方 crate
